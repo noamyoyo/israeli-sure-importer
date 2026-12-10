@@ -1,0 +1,191 @@
+diff --git a/node_modules/israeli-bank-scrapers/lib/scrapers/base-beinleumi-group.js b/node_modules/israeli-bank-scrapers/lib/scrapers/base-beinleumi-group.js
+index 4e821fa..f47be55 100644
+--- a/node_modules/israeli-bank-scrapers/lib/scrapers/base-beinleumi-group.js
++++ b/node_modules/israeli-bank-scrapers/lib/scrapers/base-beinleumi-group.js
+@@ -58,8 +58,14 @@ function createLoginFields(credentials) {
+   }];
+ }
+ function getAmountData(amountStr) {
+-  let amountStrCopy = amountStr.replace(_constants.SHEKEL_CURRENCY_SYMBOL, '');
++  let amountStrCopy = (amountStr || '').replace(_constants.SHEKEL_CURRENCY_SYMBOL, '');
++  // Normalise Unicode minus (U+2212) to ASCII '-' (defensive)
++  amountStrCopy = amountStrCopy.replace(/−/g, '-');
+   amountStrCopy = amountStrCopy.replaceAll(',', '');
++  // Strip ALL whitespace, including the space the bank inserts between the minus
++  // sign and the digits for negative balances ("- 20,926.69"). Without this,
++  // parseFloat stops at that space and returns NaN for any negative amount.
++  amountStrCopy = amountStrCopy.replace(/\s/g, '');
+   return parseFloat(amountStrCopy);
+ }
+ function getTxnAmount(txn) {
+diff --git a/node_modules/israeli-bank-scrapers/lib/scrapers/base-isracard-amex.js b/node_modules/israeli-bank-scrapers/lib/scrapers/base-isracard-amex.js
+index 17393ab..96015d4 100644
+--- a/node_modules/israeli-bank-scrapers/lib/scrapers/base-isracard-amex.js
++++ b/node_modules/israeli-bank-scrapers/lib/scrapers/base-isracard-amex.js
+@@ -340,6 +340,10 @@ class IsracardAmexBaseScraper extends _baseScraperWithBrowser.BaseScraperWithBro
+       }
+     });
+     await (0, _browser.maskHeadlessUserAgent)(this.page);
++
++    // The base scraper disables the page cache, but Isracard's bot protection answers 403 to the login
++    // page when the cache is disabled.
++    await this.page.setCacheEnabled(true);
+     await this.navigateTo(`${this.baseUrl}/personalarea/Login`);
+     this.emitProgress(_definitions.ScraperProgressTypes.LoggingIn);
+     const validateUrl = `${this.servicesUrl}?reqName=ValidateIdData`;
+diff --git a/node_modules/israeli-bank-scrapers/lib/scrapers/max.js b/node_modules/israeli-bank-scrapers/lib/scrapers/max.js
+index fb37724..f76e17e 100644
+--- a/node_modules/israeli-bank-scrapers/lib/scrapers/max.js
++++ b/node_modules/israeli-bank-scrapers/lib/scrapers/max.js
+@@ -152,7 +152,8 @@ function getTransactionType(planName, planTypeId) {
+         case 5:
+           return _transactions2.TransactionTypes.Normal;
+         default:
+-          throw new Error(`Unknown transaction type ${cleanedUpTxnTypeStr}`);
++          console.warn(`Unknown transaction type ${cleanedUpTxnTypeStr} - treating as Normal`);
++          return _transactions2.TransactionTypes.Normal;
+       }
+   }
+ }
+@@ -256,7 +257,17 @@ function prepareTransactions(txns, startMoment, combineInstallments, enableTrans
+     clonedTxns = (0, _transactions.fixInstallments)(clonedTxns);
+   }
+   clonedTxns = (0, _transactions.sortTransactionsByDate)(clonedTxns);
+-  clonedTxns = enableTransactionsFilterByDate ? (0, _transactions.filterOldTransactions)(clonedTxns, startMoment, combineInstallments || false) : clonedTxns;
++  if (enableTransactionsFilterByDate) {
++    clonedTxns = clonedTxns.filter(txn => {
++      // For recurring loans the purchaseDate is months/years in the past; use
++      // processedDate (bank charge date) when the gap exceeds 100 days so these
++      // installments are not dropped by the start-date filter.
++      const dateToCheck = txn.processedDate &&
++        new Date(txn.processedDate) - new Date(txn.date) > 100 * 86400 * 1000
++          ? txn.processedDate : txn.date;
++      return startMoment.isSameOrBefore(dateToCheck);
++    });
++  }
+   return clonedTxns;
+ }
+ async function fetchTransactions(page, options) {
+diff --git a/node_modules/israeli-bank-scrapers/lib/scrapers/visa-cal.js b/node_modules/israeli-bank-scrapers/lib/scrapers/visa-cal.js
+index 1e38c90..829def1 100644
+--- a/node_modules/israeli-bank-scrapers/lib/scrapers/visa-cal.js
++++ b/node_modules/israeli-bank-scrapers/lib/scrapers/visa-cal.js
+@@ -4,6 +4,8 @@ Object.defineProperty(exports, "__esModule", {
+   value: true
+ });
+ exports.default = void 0;
++exports.isCalApiAuthorizationRequest = isCalApiAuthorizationRequest;
++exports.isInitResponse = isInitResponse;
+ var _moment = _interopRequireDefault(require("moment"));
+ var _debug = require("../helpers/debug");
+ var _elementsInteractions = require("../helpers/elements-interactions");
+@@ -29,10 +31,14 @@ const TRANSACTIONS_REQUEST_ENDPOINT = 'https://api.cal-online.co.il/Transactions
+ const FRAMES_REQUEST_ENDPOINT = 'https://api.cal-online.co.il/Frames/api/Frames/GetFrameStatus';
+ const PENDING_TRANSACTIONS_REQUEST_ENDPOINT = 'https://api.cal-online.co.il/Transactions/api/approvals/getClearanceRequests';
+ const SSO_AUTHORIZATION_REQUEST_ENDPOINT = 'https://connect.cal-online.co.il/col-rest/calconnect/authentication/SSO';
++const API_BASE_URL = 'https://api.cal-online.co.il/';
++const INIT_REQUEST_ENDPOINT = `${API_BASE_URL}Authentication/api/account/init`;
+ const InvalidPasswordMessage = 'שם המשתמש או הסיסמה שהוזנו שגויים';
+ const ChangePasswordMessage = 'להחליף סיסמה';
+ const ChangePasswordSubtitle = 'הגיע הזמן לסיסמה חדשה';
+ const ChangePasswordUrl = '/change-password';
++// The username/password tab of the login iframe. The legacy #regular-login id is kept as a fallback.
++const PasswordLoginTabSelector = '[role="tab"][alt="כניסה עם שם משתמש"], #regular-login';
+ const debug = (0, _debug.getDebug)('visa-cal');
+ var TrnTypeCode = /*#__PURE__*/function (TrnTypeCode) {
+   TrnTypeCode["regular"] = "5";
+@@ -44,6 +50,17 @@ var TrnTypeCode = /*#__PURE__*/function (TrnTypeCode) {
+ function isAuthModule(result) {
+   return Boolean(result?.auth?.calConnectToken && String(result.auth.calConnectToken).trim());
+ }
++
++/**
++ * Cal's site may skip the connect SSO request after login, but it still sends
++ * `Authorization: CALAuthScheme <token>` on its api.cal-online.co.il calls.
++ */
++function isCalApiAuthorizationRequest(url, authorization) {
++  return url.startsWith(API_BASE_URL) && /^CALAuthScheme\s+\S+/.test(String(authorization || '').trim());
++}
++function isInitResponse(result) {
++  return Array.isArray(result?.result?.cards);
++}
+ function authModuleOrUndefined(result) {
+   return isAuthModule(result) ? result : undefined;
+ }
+@@ -215,15 +232,39 @@ class VisaCalScraper extends _baseScraperWithBrowser.BaseScraperWithBrowser {
+     debug('get the frame that holds the login');
+     const frame = await getLoginFrame(this.page);
+     debug('wait until the password login tab header is available');
+-    await (0, _elementsInteractions.waitUntilElementFound)(frame, '#regular-login');
+-    debug('navigate to the password login tab');
+-    await (0, _elementsInteractions.clickButton)(frame, '#regular-login');
+-    debug('wait until the password login tab is active');
+-    await (0, _elementsInteractions.waitUntilElementFound)(frame, 'regular-login');
+-    return frame;
++    await (0, _elementsInteractions.waitUntilElementFound)(frame, PasswordLoginTabSelector);
++    // Clicking the tab navigates the iframe, and a click that lands before its app is ready is ignored.
++    for (let attempt = 1; attempt <= 3; attempt += 1) {
++      debug(`navigate to the password login tab, attempt ${attempt}`);
++      const tabFrame = await getLoginFrame(this.page);
++      await (0, _elementsInteractions.clickButton)(tabFrame, PasswordLoginTabSelector).catch(() => debug('password login tab not clickable'));
++      let loginFrame = null;
++      try {
++        await (0, _waiting.waitUntil)(async () => {
++          const current = await getLoginFrame(this.page);
++          const userName = await current.$('[formcontrolname="userName"]').catch(() => null);
++          loginFrame = userName && (await userName.isVisible().catch(() => false)) ? current : null;
++          return !!loginFrame;
++        }, 'wait until the password login form is visible', 5000, 250);
++      } catch {
++        debug('password login form did not open');
++      }
++      if (loginFrame) {
++        return loginFrame;
++      }
++    }
++    throw new Error('failed to open the password login tab');
+   };
+   async getCards() {
+-    const initData = await (0, _waiting.waitUntil)(() => (0, _storage.getFromSessionStorage)(this.page, 'init'), 'get init data in session storage', 10000, 1000);
++    let initData;
++    try {
++      initData = await (0, _waiting.waitUntil)(() => (0, _storage.getFromSessionStorage)(this.page, 'init'), 'get init data in session storage', 10000, 1000);
++    } catch (e) {
++      const fromNetwork = await this.initResponsePromise;
++      if (!isInitResponse(fromNetwork)) throw e;
++      debug('init data not in session storage, using the account/init response');
++      initData = fromNetwork;
++    }
+     if (!initData) {
+       throw new Error('could not find "init" data in session storage');
+     }
+@@ -265,6 +306,18 @@ class VisaCalScraper extends _baseScraperWithBrowser.BaseScraperWithBrowser {
+       debug('error while waiting for the token request', e);
+       return undefined;
+     });
++    this.apiAuthRequestPromise = this.page.waitForRequest(request => isCalApiAuthorizationRequest(request.url(), request.headers().authorization), {
++      timeout: 20_000
++    }).catch(e => {
++      debug('no api request with an authorization header', e);
++      return undefined;
++    });
++    this.initResponsePromise = this.page.waitForResponse(response => response.url().startsWith(INIT_REQUEST_ENDPOINT) && response.request().method() === 'POST', {
++      timeout: 20_000
++    }).then(response => response.json()).catch(e => {
++      debug('account/init response not captured', e);
++      return undefined;
++    });
+     return {
+       loginUrl: `${LOGIN_URL}`,
+       fields: createLoginFields(credentials),
+@@ -281,6 +334,10 @@ class VisaCalScraper extends _baseScraperWithBrowser.BaseScraperWithBrowser {
+           }
+           const request = await this.authRequestPromise;
+           this.authorization = String(request?.headers().authorization || '').trim();
++          if (!this.authorization) {
++            const apiRequest = await this.apiAuthRequestPromise;
++            this.authorization = String(apiRequest?.headers().authorization || '').trim();
++          }
+         } catch (e) {
+           const currentUrl = await (0, _navigation.getCurrentUrl)(this.page);
+           if (currentUrl.endsWith('dashboard')) return;

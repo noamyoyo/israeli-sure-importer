@@ -9,6 +9,14 @@ WORKDIR /build
 COPY package.json package-lock.json ./
 COPY patches/ ./patches/
 RUN npm ci
+# Fail the build loudly if the local patch did not apply (patch-package errors did not fail npm ci).
+RUN cd node_modules/israeli-bank-scrapers/lib/scrapers \
+ && grep -qF 'treating as Normal' max.js \
+ && grep -qF '100 * 86400' max.js \
+ && grep -qF 'replace(/\s/g' base-beinleumi-group.js \
+ && grep -qF 'PasswordLoginTabSelector' visa-cal.js \
+ && grep -qF 'isCalApiAuthorizationRequest' visa-cal.js \
+ && grep -qF 'setCacheEnabled(true)' base-isracard-amex.js
 
 COPY tsconfig.json ./
 COPY src/ ./src/
